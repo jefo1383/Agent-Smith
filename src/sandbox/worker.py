@@ -5,14 +5,14 @@ network isolation, restricted builtins, and communicating with the parent
 sandbox manager over a multiprocessing Pipe.
 """
 
-from src import (FinalAnswerSignal, apply_memory_limit,
-                 disable_network, get_safe_builtins)
 from contextlib import redirect_stderr, redirect_stdout
 from multiprocessing.connection import Connection
 from typing import Any, Callable, Optional
 import ast
 import io
 import traceback
+from src.sandbox.security import (FinalAnswerSignal, apply_memory_limit,
+                                  disable_network, get_safe_builtins)
 
 
 def _make_tool_proxy(tool_name: str, conn: Connection) -> Callable[..., Any]:
@@ -25,12 +25,15 @@ def _make_tool_proxy(tool_name: str, conn: Connection) -> Callable[..., Any]:
     Returns:
         A function forwarding positional and keyword arguments over IPC.
     """
-    # À implémenter :
-    # Définir `_proxy(*args: Any, **kwargs: Any) -> Any`:
-    #   1. Envoyer {"type": "tool_call", "name": tool_name, "args": args, "kwargs": kwargs}
-    #   2. Attendre `response = conn.recv()`
-    #   3. Si `response.get("error")` est non nul -> lever RuntimeError(response["error"])
-    #   4. Retourner `response.get("result")`
+    def _proxy(*args: Any, **kwargs: Any) -> Any:
+        conn.send(
+            {"type": "tool_call", "name": tool_name,
+             "args": args, "kwargs": kwargs})
+        response = conn.recv()
+        if response.get("error") is not None:
+            raise RuntimeError(response["error"])
+        return response.get("result")
+    return _proxy
 
 
 def _execute_code(code: str, namespace: dict[str, Any]) -> dict[str, Any]:
@@ -47,15 +50,37 @@ def _execute_code(code: str, namespace: dict[str, Any]) -> dict[str, Any]:
         Dictionary containing stdout, stderr, return_value, final_answer,
         and error.
     """
-    # À implémenter :
-    # 1. Initialiser stdout_buf, stderr_buf, return_value (Optional[str]),
-    #    final_answer (Optional[str]), error (Optional[str])
-    # 2. Dans `with redirect_stdout(stdout_buf), redirect_stderr(stderr_buf):`
-    #    - `tree = ast.parse(code, filename="<sandbox>", mode="exec")`
-    #    - Gérer le cas `tree.body` vide
-    #    - Si `isinstance(tree.body[-1], ast.Expr)` : exec le préfixe + eval la fin -> repr()
-    #    - Sinon : exec(compile(tree, "<sandbox>", "exec"), namespace)
-    # 3. Gérer FinalAnswerSignal, (KeyboardInterrupt, SystemExit), et Exception
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    return_value: Optional[str] = None
+    final_answer: Optional[str] = None
+    error: Optional[str] = None
+    try:
+        with redirect_stderr(stderr_buf), redirect_stdout(stdout_buf):
+            tree = ast.parse(code, filename="<sandbox>", mode="exec")
+            if tree.body:
+                if isinstance(tree.body[-1], ast.Expr):
+                    if tree.body[:-1]:
+                        node = ast.Module(body=tree.body[:-1], type_ignores=[])
+                        prefix = ast.fix_missing_locations(node)
+                        exec(compile(prefix, "<sandbox>", "exec"), namespace)
+                    val = ast.Expression(tree.body[-1].value)
+                    last = ast.fix_missing_locations(val)
+                    res_eval = eval(compile(last, "<sandbox>", "eval"),
+                                    namespace)
+                    if res_eval is not None:
+                        return_value = repr(res_eval)
+                else:
+                    exec(compile(tree, "<sandbox>", "exec"), namespace)
+    except FinalAnswerSignal as sig:
+        final_answer = sig.answer
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
+        error = traceback.format_exc()
+    return {"stdout": stdout_buf.getvalue(), "stderr": stderr_buf.getvalue(),
+            "return_value": return_value, "final_answer": final_answer,
+            "error": error}
 
 
 def worker_loop(
@@ -77,13 +102,29 @@ def worker_loop(
         max_memory_mb: Virtual memory limit in megabytes.
         tool_names: List of MCP tool names to inject as proxies.
     """
-    # À implémenter :
-    # 1. Définir la fonction locale `_final_answer(answer: Any) -> None`
-    #    qui lève `FinalAnswerSignal(answer if isinstance(answer, str) else str(answer))`
-    # 2. Construire `safe_builtins = get_safe_builtins(...)`
-    # 3. Initialiser `namespace` avec `__builtins__`, `__name__="__sandbox__"`,
-    #    `final_answer`, et un proxy par outil de `tool_names`
-    # 4. Appliquer `apply_memory_limit(max_memory_mb)` et `disable_network()`
-    # 5. Boucler sur `conn.recv()` (en attrapant EOFError pour quitter proprement) :
-    #    - Si `msg.get("type") == "stop"` -> break
-    #    - Si `msg.get("type") == "exec"` -> exécuter et `conn.send(result)`
+    def _final_answer(answer: Any) -> None:
+        raise FinalAnswerSignal(answer if isinstance(answer, str) else
+                                str(answer))
+
+    safe_builtins = get_safe_builtins(authorized_imports, allowed_directories)
+    namespace: dict[str, Any] = {
+        "__builtins__": safe_builtins, "__name__": "__sandbox__",
+        "final_answer": _final_answer
+    }
+    for tool in tool_names:
+        namespace[tool] = _make_tool_proxy(tool, conn)
+    apply_memory_limit(max_memory_mb)
+    disable_network()
+    try:
+        while True:
+            msg = conn.recv()
+            if msg.get("type") == "stop":
+                break
+            if msg.get("type") == "exec":
+                res = _execute_code(msg["code"], namespace)
+                res["type"] = "result"
+                conn.send(res)
+    except EOFError:
+        return
+    finally:
+        conn.close()
