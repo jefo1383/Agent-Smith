@@ -138,21 +138,19 @@ class SandboxManager:
         tool_name = msg.get("name")
         args = msg.get("args", ())
         kwargs = msg.get("kwargs", {})
-        succes = {"type": "tool_result", "result": "", "error": None}
-        err = {"type": "tool_result", "result": None, "error": ""}
-        if isinstance(tool_name, str):
-            tool_fn = self._tools.get(tool_name)
+        tool_fn = (self._tools.get(tool_name) if
+                   isinstance(tool_name, str) else None)
         if tool_fn is None:
-            err["error"] = "tool name unknown"
-            return err
+            return {"type": "tool_result", "result": None,
+                    "error": "tool name unknown"}
         try:
-            succes["result"] = tool_fn(*args, **kwargs)
-            return succes
+            return {"type": "tool_result", "result": tool_fn(*args, **kwargs),
+                    "error": None}
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as e:
-            err["error"] = f"{type(e).__name__}: {e}"
-            return err
+            return {"type": "tool_result", "result": None,
+                    "error": f"{type(e).__name__}: {e}"}
 
     def execute(self, code: str) -> SandboxResult:
         """Execute Python code in the sandbox with hard timeout enforcement.
@@ -163,9 +161,11 @@ class SandboxManager:
         Returns:
             SandboxResult with captured outputs, final answer, or error info.
         """
-        if self._conn is None:
-            self.start()
-        if self._conn is None:
+        if (self._conn is None or self._process is None or not
+                self._process.is_alive()):
+            self.restart()
+        if (self._conn is None or self._process is None or
+                not self._process.is_alive()):
             raise RuntimeError("Sandbox worker failed to start")
         self._conn.send({"type": "exec", "code": code})
         remaining = float(self.config.max_execution_time_seconds)
@@ -175,11 +175,7 @@ class SandboxManager:
                 ready = self._conn.poll(remaining)
                 remaining -= (time.monotonic() - start_wait)
                 if not ready:
-                    self.restart()
-                    return SandboxResult(
-                        timed_out=True,
-                        error="Timeout ! Worker has been restarted"
-                    )
+                    break
                 msg: dict[str, Any] = self._conn.recv()
                 if msg.get("type") == "tool_call":
                     self._conn.send(self._dispatch_tool_call(msg))
@@ -192,6 +188,15 @@ class SandboxManager:
                         final_answer=msg.get("final_answer", None),
                         error=msg.get("error", None)
                     )
+                else:
+                    raise RuntimeError(
+                        f"'type' {msg.get('type', '')} is not valid")
+            self.restart()
+            return SandboxResult(
+                timed_out=True,
+                error=(f"Timeout {self.config.max_execution_time_seconds}s"
+                       " ! Worker has been restarted")
+            )
         except (EOFError, BrokenPipeError):
             exitcode = self._process.exitcode if self._process else None
             self.restart()
