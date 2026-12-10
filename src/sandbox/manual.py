@@ -125,21 +125,54 @@ def generate_sandbox_manual(
     Returns:
         Markdown-formatted manual string ready for the LLM prompt.
     """
-    # À implémenter :
-    # 1. Section Environnement / Restrictions (imports, répertoires, timeout, RAM, pas de réseau)
-    # 2. Section Built-in `final_answer(answer: str)`
-    # 3. Section Outils MCP (boucler sur `tools` avec `format_tool_doc`, ou indiquer qu'aucun n'est connecté)
-    # 4. Sections optionnelles Resources / Prompts si non vides
     sections: list[str] = []
-    sections.append("Sandbox manual:\n\n")
-    environment = ""
+    sections.append("# Sandbox manual:\n")
 
-    environment += "Config:\n\nAuthorized imports:\n"
+    environment = ""
+    environment += "## Config:\n\n### Authorized imports:\n"
     environment += ((", ".join(config.authorized_imports) + "\n") if
                     config.authorized_imports else "none\n")
-    environment += "Allowed directories:\n"
+    environment += "### Allowed directories:\n"
     environment += ((", ".join(config.allowed_directories) + "\n") if
                     config.allowed_directories else "none\n")
-    environment += f"Timeout: {config.max_execution_time_seconds} s\n"
-    environment += f"Max memory usage: {config.max_memory_mb} MB\n"
-    environment += "Network disabled"
+    environment += f"### Timeout: {config.max_execution_time_seconds} s\n"
+    environment += f"### Max memory usage: {config.max_memory_mb} MB\n"
+    environment += "### Network: disabled\n"
+    environment += "### Variables you create persist across steps.\n"
+    environment += "Use print(...) to display what you want to observe.\n"
+    sections.append(environment)
+
+    answer = ""
+    answer += ("## Final_answer:\n\n'final_answer(answer: str) -> None'\n"
+               "Built into the sandbox (it is not an MCP tool). "
+               "You must call it with your final solution "
+               "to complete the task.\n")
+    sections.append(answer)
+
+    mcp_tools = "## MCP tools available:\n\n"
+    if tools:
+        mcp_tools += "```python\n"
+        for t in tools:
+            mcp_tools += (f"{format_tool_doc(t)}\n")
+        mcp_tools += "\n```"
+    else:
+        mcp_tools += "No external MCP tools connected.\n"
+    sections.append(mcp_tools)
+
+    if resources:
+        res = "## MCP resources metadata:\n\n"
+        for r in resources:
+            for key, value in r.items():
+                res += f"- {key}: {value}\n"
+            res += "\n"
+        sections.append(res)
+
+    if prompts:
+        pro = "## MCP prompts metadata:\n\n"
+        for p in prompts:
+            for k_p, k_v in p.items():
+                pro += f"- {k_p}: {k_v}\n"
+            pro += "\n"
+        sections.append(pro)
+
+    return "\n\n".join(sections)
