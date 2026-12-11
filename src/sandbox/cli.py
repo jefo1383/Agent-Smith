@@ -27,12 +27,8 @@ def load_config(config_path: Optional[str]) -> SandboxConfig:
     """
     if not config_path:
         return SandboxConfig()
-    try:
-        config_text = Path(config_path).read_text(encoding="utf-8")
-        return SandboxConfig.model_validate_json(config_text)
-    except (FileNotFoundError, OSError, ValidationError) as e:
-        print(f"Error({config_path}): {e}\n", file=sys.stderr)
-        sys.exit(1)
+    config_text = Path(config_path).read_text(encoding="utf-8")
+    return SandboxConfig.model_validate_json(config_text)
 
 
 def _format_result(result: SandboxResult) -> str:
@@ -56,7 +52,7 @@ def _format_result(result: SandboxResult) -> str:
     if result.final_answer:
         res += f"[final_answer]: {result.final_answer}\n"
     if res:
-        res += "Result:\n"
+        res = "Result:\n" + res
     return res
 
 
@@ -69,8 +65,9 @@ def run_repl(manager: SandboxManager) -> None:
         manager: Active SandboxManager instance.
     """
     print("==============================")
-    print(f"Allowed directories:\n{manager.config.allowed_directories}")
-    print(f"Authorized imports:\n{manager.config.authorized_imports}")
+    print("REPL MODE:")
+    print(f"Allowed directories: {manager.config.allowed_directories}")
+    print(f"Authorized imports: {manager.config.authorized_imports}")
     print(f"Max execution time: "
           f"{manager.config.max_execution_time_seconds} s")
     print(f"Max memory: {manager.config.max_memory_mb} MB")
@@ -84,13 +81,16 @@ def run_repl(manager: SandboxManager) -> None:
             if (not buffer and line.strip() in
                     {"exit", "exit()", "quit", "quit()"}):
                 break
-            if line:
-                buffer.append(line)
-                if not codeop.compile_command("\n".join(buffer)):
-                    continue
-                else:
-                    print(_format_result(manager.execute("\n".join(buffer))))
-                    buffer = []
+            if not buffer and not line.strip():
+                continue
+            buffer.append(line)
+            if not codeop.compile_command("\n".join(buffer)):
+                continue
+            else:
+                res = _format_result(manager.execute("\n".join(buffer)))
+                if res:
+                    print(res)
+                buffer = []
         except EOFError:
             print("")
             break
@@ -109,9 +109,15 @@ def main(argv: Optional[list[str]] = None) -> None:
     Args:
         argv: Optional argument list for programmatic testing.
     """
-    # À implémenter :
-    # 1. Parser `config_file` (nargs="?", default=None), `--mcp-stdio`, `--mcp-server`
-    # 2. Charger config = load_config(args.config_file)
-    # 3. Gérer proprement les erreurs de config (message sur stderr + sys.exit(1))
-    # 4. Ouvrir `with SandboxManager(config) as manager:` et appeler `run_repl(manager)`
-    
+    try:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("config_file", nargs="?", default=None)
+        parser.add_argument("--mcp-stdio")
+        parser.add_argument("--mcp-server")
+        args = parser.parse_args(argv)
+        config = load_config(args.config_file)
+        with SandboxManager(config) as manager:
+            run_repl(manager)
+    except (OSError, ValidationError, argparse.ArgumentError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
