@@ -98,25 +98,101 @@ class MCPClient:
             server_url: Streamable HTTP endpoint URL for a remote MCP server.
             timeout_seconds: Connection startup timeout in seconds.
         """
-        # À implémenter :
-        # Valider qu'exactement l'un de stdio_command ou server_url est fourni (sinon ValueError).
-        # Préparer self.tools, self.resources, self.prompts,
-        # _loop, _session, _thread, _ready_event, _stop_event, _startup_error.
+        if bool(stdio_command) == bool(server_url):
+            raise ValueError("Provide exactly one of stdio_command or "
+                             "server_url")
+        self._stdio_command: Optional[str] = stdio_command
+        self._server_url: Optional[str] = server_url
+        self._timeout_seconds: float = timeout_seconds
+        self.tools: list[ToolSpec] = []
+        self.resources: list[dict[str, str]] = []
+        self.prompts: list[dict[str, str]] = []
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._session: Optional[ClientSession] = None
+        self._thread: Optional[threading.Thread] = None
+        self._ready_event: threading.Event = threading.Event()
+        self._stop_event: Optional[asyncio.Event] = None
+        self._startup_error: Optional[BaseException] = None
 
     def __enter__(self) -> "MCPClient":
         """Connect to the MCP server upon entering a context manager."""
+        self.start()
+        return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Close the MCP connection cleanly when leaving the context."""
+        self.stop()
 
     def start(self) -> None:
         """Start the background event loop thread and wait until connected."""
+        if (isinstance(self._thread, threading.Thread) and
+                self._thread.is_alive()):
+            return
+        self._ready_event.clear()
+        self._startup_error = None
+        self._thread = threading.Thread(
+            target=lambda: asyncio.run(self._run_session()),
+            daemon=True
+        )
+        self._thread.start()
+        ready = self._ready_event.wait(timeout=self._timeout_seconds)
+        if not ready:
+            self.stop()
+            raise TimeoutError(f"Timeout from {self._timeout_seconds} s")
+        if self._startup_error:
+            self.stop()
+            raise self._startup_error
 
     def stop(self) -> None:
         """Signal the background MCP session to close and join its thread."""
+        if (isinstance(self._loop, asyncio.AbstractEventLoop) and
+                not self._loop.is_closed() and
+                isinstance(self._stop_event, asyncio.Event)):
+            try:
+                self._loop.call_soon_threadsafe(self._stop_event.set)
+            except RuntimeError:
+                pass
+        if isinstance(self._thread, threading.Thread):
+            self._thread.join(timeout=5.0)
+        self._loop = None
+        self._session = None
+        self._thread = None
+        self._stop_event = None
+
+    async def _serve_session(self, read_stream: Any, write_stream: Any) -> None:
+        """"""
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            await self._discover_capabilities(session)
+            self._session = session
+            self._ready_event.set()
+            if self._stop_event is not None:
+                await self._stop_event.wait()
 
     async def _run_session(self) -> None:
         """Manage the async transport, session lifecycle, and discovery."""
+        self._loop = asyncio.get_running_loop()
+        self._stop_event = asyncio.Event()
+        try:
+            if self._stdio_command:
+                parts = shlex.split(self._stdio_command)
+                if not parts:
+                    raise ValueError("Stdio command not valid")
+                params = StdioServerParameters(command=parts[0],
+                                               args=parts[1:],
+                                               env=dict(os.environ))
+                async with stdio_client(params) as (read_stream, write_stream):
+                    await self._serve_session(read_stream, write_stream)
+            elif self._server_url:
+                async with streamable_http_client(self._server_url) as (
+                        read_stream, write_stream):
+                    await self._serve_session(read_stream, write_stream)
+        except BaseException as err:
+            if not self._ready_event.is_set():
+                self._startup_error = err
+        finally:
+            self._session = None
+            self._ready_event.set()
 
     async def _discover_capabilities(self, session: ClientSession) -> None:
         """Discover tools, resources, and prompts exposed by the MCP server."""
