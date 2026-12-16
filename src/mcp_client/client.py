@@ -6,7 +6,7 @@ resources, and prompts safely.
 """
 
 from concurrent.futures import Future
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Coroutine
 import asyncio
 import os
 import shlex
@@ -159,8 +159,14 @@ class MCPClient:
         self._thread = None
         self._stop_event = None
 
-    async def _serve_session(self, read_stream: Any, write_stream: Any) -> None:
-        """"""
+    async def _serve_session(
+            self, read_stream: Any, write_stream: Any) -> None:
+        """Initialize the MCP session, discover capabilities, and keep it open.
+
+        Args:
+            read_stream: Incoming message stream from the MCP transport.
+            write_stream: Outgoing message stream to the MCP transport.
+        """
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             await self._discover_capabilities(session)
@@ -196,23 +202,174 @@ class MCPClient:
 
     async def _discover_capabilities(self, session: ClientSession) -> None:
         """Discover tools, resources, and prompts exposed by the MCP server."""
+        self.tools = []
+        res_tools = await session.list_tools()
+        for t in res_tools.tools:
+            self.tools.append(
+                ToolSpec(name=t.name,
+                         description=t.description if t.description else "",
+                         input_schema=dict(t.input_schema or {})))
+
+        self.resources = []
+        try:
+            res_ress = await session.list_resources()
+            for r in res_ress.resources:
+                self.resources.append(
+                    {
+                        "uri": str(r.uri),
+                        "name": str(r.name) if r.name else "",
+                        "description": (str(r.description) if
+                                        r.description else ""),
+                        "mime_type": str(r.mime_type) if r.mime_type else ""
+                    }
+                )
+        except Exception:
+            self.resources = []
+
+        self.prompts = []
+        try:
+            res_prompts = await session.list_prompts()
+            for p in res_prompts.prompts:
+                self.prompts.append(
+                    {
+                        "name": str(p.name),
+                        "description": (str(p.description) if
+                                        p.description else "")
+                    }
+                )
+        except Exception:
+            self.prompts = []
+
+    def _require_session(self) -> ClientSession:
+        """Return the active ClientSession or raise if disconnected.
+
+        Returns:
+            Active connected ClientSession instance.
+
+        Raises:
+            RuntimeError: If the client is not connected.
+        """
+        if self._session is None:
+            raise RuntimeError("MCP client is not connected")
+        else:
+            return self._session
+
+    def _submit_coro(self, coro: Coroutine[Any, Any, Any]) -> Any:
+        """Submit a coroutine to the MCP background loop and wait for result.
+
+        Args:
+            coro: Coroutine created from an active ClientSession method.
+
+        Returns:
+            Result returned by the awaited coroutine.
+
+        Raises:
+            RuntimeError: If the background event loop is not running.
+        """
+        if self._loop and not self._loop.is_closed():
+            future: Future[Any] = asyncio.run_coroutine_threadsafe(
+                coro, self._loop)
+            return future.result()
+        else:
+            coro.close()
+            raise RuntimeError("MCP loop is closed")
 
     def call_tool(
         self,
         name: str,
         arguments: Optional[dict[str, Any]] = None,
     ) -> Any:
-        """Invoke an MCP tool synchronously and return its parsed output."""
+        """Invoke an MCP tool synchronously and return its parsed output.
+
+        Args:
+            name: Name of the MCP tool to invoke.
+            arguments: Optional dictionary of named arguments for the tool.
+
+        Returns:
+            Parsed text or structured result returned by the tool.
+
+        Raises:
+            RuntimeError: If disconnected, invalid response, or tool error.
+        """
+        session = self._require_session()
+        result = self._submit_coro(session.call_tool(name, arguments or {}))
+        if isinstance(result, mcp_types.CallToolResult):
+            return _extract_tool_result(result)
+        else:
+            raise RuntimeError(f"Error while calling tool {name}")
 
     def read_resource(self, uri: str) -> str:
-        """Read an MCP resource synchronously by URI."""
+        """Read an MCP resource synchronously by URI.
+
+        Args:
+            uri: Resource URI exposed by the MCP server.
+
+        Returns:
+            Concatenated text contents of the resource.
+
+        Raises:
+            RuntimeError: If disconnected or response type is unexpected.
+        """
+        session = self._require_session()
+        result = self._submit_coro(session.read_resource(uri))
+        res: list[str] = []
+        if isinstance(result, mcp_types.ReadResourceResult):
+            for i in result.contents:
+                if isinstance(i, mcp_types.TextResourceContents):
+                    res.append(i.text)
+                elif isinstance(i, mcp_types.BlobResourceContents):
+                    res.append(f"[binary: {i.mime_type}]")
+        else:
+            raise RuntimeError("MCP disconnected or "
+                               "invalid resource response type")
+        return "\n".join(res)
 
     def get_prompt(
         self,
         name: str,
         arguments: Optional[dict[str, str]] = None,
     ) -> str:
-        """Retrieve a formatted MCP prompt synchronously by name."""
+        """Retrieve a formatted MCP prompt synchronously by name.
+
+        Args:
+            name: Prompt identifier exposed by the MCP server.
+            arguments: Optional string template arguments for the prompt.
+
+        Returns:
+            Formatted prompt messages joined as text.
+
+        Raises:
+            RuntimeError: If disconnected or response type is unexpected.
+        """
+        session = self._require_session()
+        result = self._submit_coro(session.get_prompt(name, arguments))
+        res: list[str] = []
+        if isinstance(result, mcp_types.GetPromptResult):
+            for m in result.messages:
+                if isinstance(m.content, mcp_types.TextContent):
+                    res.append(f"{m.role}: {m.content.text}")
+        else:
+            raise RuntimeError("MCP disconnected or "
+                               "invalid prompt response type")
+        return "\n".join(res)
 
     def get_callable_tools(self) -> dict[str, Callable[..., Any]]:
-        """Build Python callable wrappers for all discovered MCP tools."""
+        """Build Python callable wrappers for all discovered MCP tools.
+
+        Returns:
+            Dictionary mapping each tool name to a synchronous Python callable.
+        """
+        def _make_wrapper(spec: ToolSpec) -> Callable[..., Any]:
+            """Create a synchronous callable wrapper for an MCP tool."""
+
+            def _wrapper(*args: Any, **kwargs: Any) -> Any:
+                """Bind Python arguments and invoke the MCP tool."""
+                tool_args = _bind_tool_arguments(spec.input_schema,
+                                                 args, kwargs)
+                return self.call_tool(spec.name, tool_args)
+
+            _wrapper.__name__ = spec.name
+            _wrapper.__doc__ = spec.description
+            return _wrapper
+
+        return {tool.name: _make_wrapper(tool) for tool in self.tools}
