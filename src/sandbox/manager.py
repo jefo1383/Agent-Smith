@@ -47,12 +47,14 @@ class SandboxManager:
         self,
         config: Optional[SandboxConfig] = None,
         tools: Optional[dict[str, Callable[..., Any]]] = None,
+        max_output_chars: int = 20000
     ) -> None:
         """Initialize the manager without starting the worker yet.
 
         Args:
             config: Sandbox limits configuration (uses defaults if None).
             tools: Mapping of tool names to host-side callables.
+            max_output_chars: Maximum number of characters for the result.
         """
         self.config = config if config is not None else SandboxConfig()
         self._tools: dict[str, Callable[..., Any]] = (
@@ -60,6 +62,22 @@ class SandboxManager:
         self._ctx = multiprocessing.get_context("spawn")
         self._process: Optional[SpawnProcess] = None
         self._conn: Optional[Connection] = None
+        self._max_output_chars: int = max_output_chars
+
+    def _truncate(self, text: str) -> str:
+        """Truncate text exceeding max_output_chars with an explicit notice.
+
+        Args:
+            text: Output string to check against the size limit.
+
+        Returns:
+            Original text or truncated text with a notice suffix.
+        """
+        if len(text) > self._max_output_chars:
+            return (text[:self._max_output_chars] +
+                    f"\n[Output truncated: showed {self._max_output_chars} of "
+                    f"{len(text)} characters]")
+        return text
 
     def __enter__(self) -> "SandboxManager":
         """Start the sandbox worker upon entering a context manager."""
@@ -136,8 +154,8 @@ class SandboxManager:
             IPC response dictionary with 'type', 'result', and 'error'.
         """
         tool_name = msg.get("name")
-        args = msg.get("args", ())
-        kwargs = msg.get("kwargs", {})
+        args = msg.get("args") or ()
+        kwargs = msg.get("kwargs") or {}
         tool_fn = (self._tools.get(tool_name) if
                    isinstance(tool_name, str) else None)
         if tool_fn is None:
@@ -182,12 +200,21 @@ class SandboxManager:
                     continue
                 if msg.get("type") == "result":
                     return SandboxResult(
-                        stdout=msg.get("stdout", ""),
-                        stderr=msg.get("stderr", ""),
-                        return_value=msg.get("return_value", None),
+                        stdout=self._truncate(msg.get("stdout", "")),
+                        stderr=self._truncate(msg.get("stderr", "")),
+                        return_value=(self._truncate(
+                            msg.get("return_value", "")) if
+                            msg.get("return_value") else None),
                         final_answer=msg.get("final_answer", None),
-                        error=msg.get("error", None)
+                        error=(self._truncate(msg.get("error", "")) if
+                               msg.get("error") else None)
                     )
+                if msg.get("type") == "control_exception":
+                    self.stop()
+                    if msg.get("exc_type") == "KeyboardInterrupt":
+                        raise KeyboardInterrupt()
+                    else:
+                        raise SystemExit(msg.get("code"))
                 else:
                     raise RuntimeError(
                         f"'type' {msg.get('type', '')} is not valid")
@@ -195,13 +222,15 @@ class SandboxManager:
             return SandboxResult(
                 timed_out=True,
                 error=(f"Timeout {self.config.max_execution_time_seconds}s"
-                       " ! Worker has been restarted")
+                       " ! Worker has been restarted and the sandbox variables"
+                       " have been reset.")
             )
         except (EOFError, BrokenPipeError):
             exitcode = self._process.exitcode if self._process else None
             self.restart()
             return SandboxResult(
-                error=f"Exitcode = {exitcode}. Worker has been restarted"
+                error=f"Exitcode = {exitcode}. Worker has been restarted and "
+                "the sandbox variables have been reset."
             )
         except (KeyboardInterrupt, SystemExit):
             self.stop()

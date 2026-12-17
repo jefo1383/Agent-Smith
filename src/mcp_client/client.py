@@ -72,7 +72,7 @@ def _extract_tool_result(result: mcp_types.CallToolResult) -> Any:
             text.append(b.text)
     res = "\n".join(text)
     if result.is_error:
-        raise RuntimeError(res)
+        raise RuntimeError(res or "MCP tool returned an error")
     return res if text else result.structured_content
 
 
@@ -372,4 +372,16 @@ class MCPClient:
             _wrapper.__doc__ = spec.description
             return _wrapper
 
-        return {tool.name: _make_wrapper(tool) for tool in self.tools}
+        callables: dict[str, Callable[..., Any]] = {
+            tool.name: _make_wrapper(tool) for tool in self.tools}
+        if self.resources:
+            if "read_resource" not in callables:
+                callables["read_resource"] = self.read_resource
+            if "list_resources" not in callables:
+                callables["list_resources"] = lambda: list(self.resources)
+        if self.prompts:
+            if "get_prompt" not in callables:
+                callables["get_prompt"] = self.get_prompt
+            if "list_prompts" not in callables:
+                callables["list_prompts"] = lambda: list(self.prompts)
+        return callables

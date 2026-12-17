@@ -126,5 +126,18 @@ def worker_loop(
                 conn.send(res)
     except EOFError:
         return
+    except (KeyboardInterrupt, SystemExit) as exc:
+        try:
+            conn.send(
+                {
+                    "type": "control_exception",
+                    "exc_type": type(exc).__name__,
+                    "code": exc.code if isinstance(exc, SystemExit) else None
+                }
+            )
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            raise
     finally:
         conn.close()

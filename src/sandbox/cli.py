@@ -6,14 +6,16 @@ statements interactively.
 """
 
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Any, Callable
 from pydantic import ValidationError
+from contextlib import ExitStack
 import argparse
 import codeop
 import sys
 
 from src.models import SandboxConfig
 from src.sandbox.manager import SandboxManager, SandboxResult
+from src.mcp_client.client import MCPClient
 
 
 def load_config(config_path: Optional[str]) -> SandboxConfig:
@@ -56,18 +58,22 @@ def _format_result(result: SandboxResult) -> str:
     return res
 
 
-def run_repl(manager: SandboxManager) -> None:
+def run_repl(manager: SandboxManager,
+             mcp_client: Optional[MCPClient] = None) -> None:
     """Run an interactive read-eval-print loop inside the sandbox.
 
     Exits cleanly on 'exit', 'quit', or EOF (Ctrl+D).
 
     Args:
         manager: Active SandboxManager instance.
+        mcp_client: Active MCPClient instance.
     """
     print("==============================")
     print("REPL MODE:")
     print(f"Allowed directories: {manager.config.allowed_directories}")
     print(f"Authorized imports: {manager.config.authorized_imports}")
+    if mcp_client:
+        print([t.name for t in mcp_client.tools])
     print(f"Max execution time: "
           f"{manager.config.max_execution_time_seconds} s")
     print(f"Max memory: {manager.config.max_memory_mb} MB")
@@ -116,8 +122,22 @@ def main(argv: Optional[list[str]] = None) -> None:
         parser.add_argument("--mcp-server")
         args = parser.parse_args(argv)
         config = load_config(args.config_file)
-        with SandboxManager(config) as manager:
-            run_repl(manager)
-    except (OSError, ValidationError, argparse.ArgumentError) as e:
+        with ExitStack() as stack:
+            mcp_client: Optional[MCPClient] = None
+            tools: dict[str, Callable[..., Any]] = {}
+            if args.mcp_stdio or args.mcp_server:
+                mcp_client = stack.enter_context(
+                    MCPClient(
+                        stdio_command=args.mcp_stdio,
+                        server_url=args.mcp_server
+                    )
+                )
+                tools = mcp_client.get_callable_tools()
+            manager = stack.enter_context(
+                SandboxManager(config, tools=tools)
+            )
+            run_repl(manager, mcp_client=mcp_client)
+    except (OSError, ValidationError, argparse.ArgumentError, ValueError,
+            RuntimeError, TimeoutError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

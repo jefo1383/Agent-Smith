@@ -161,6 +161,8 @@ def generate_sandbox_manual(
 
     if resources:
         res = "## MCP resources metadata:\n\n"
+        res += ("Access with read_resource(uri: str) -> str or "
+                "list_resources()\n")
         for r in resources:
             for key, value in r.items():
                 res += f"- {key}: {value}\n"
@@ -169,6 +171,8 @@ def generate_sandbox_manual(
 
     if prompts:
         pro = "## MCP prompts metadata:\n\n"
+        pro += ("Access with get_prompt(name: str, arguments: dict[str, str] "
+                "| None = None) -> str or list_prompts()\n")
         for p in prompts:
             for k_p, k_v in p.items():
                 pro += f"- {k_p}: {k_v}\n"
