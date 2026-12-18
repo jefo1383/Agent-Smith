@@ -17,6 +17,9 @@ PROVIDER_ENV_MAP: dict[str, tuple[str, ...]] = {
     "aistudio.google.com": (
         "GEMINI_API_KEYS", "GEMINI_API_KEY", "GOOGLE_API_KEY",
     ),
+    "googleapis.com": (
+        "GEMINI_API_KEYS", "GEMINI_API_KEY", "GOOGLE_API_KEY"
+    ),
     "groq.com": ("GROQ_API_KEYS", "GROQ_API_KEY"),
     "together.xyz": ("TOGETHER_API_KEYS", "TOGETHER_API_KEY"),
     "cerebras.ai": ("CEREBRAS_API_KEYS", "CEREBRAS_API_KEY"),
@@ -42,13 +45,24 @@ def load_api_keys_for_provider(
     Raises:
         ValueError: If no API key is found for the requested provider.
     """
-    # À implémenter :
-    # 1. Appeler load_dotenv(env_file) si env_file est donné, sinon load_dotenv()
-    # 2. Chercher dans PROVIDER_ENV_MAP quelle entrée correspond à provider_url.lower()
-    #    (avec fallback sur ("LLM_API_KEYS", "LLM_API_KEY", "OPENAI_API_KEY"))
-    # 3. Pour chaque variable d'env trouvée, découper sur "," puis .strip(),
-    #    dédoublonner en gardant l'ordre
-    # 4. Si la liste finale est vide -> lever ValueError explicite listant les variables attendues
+    load_dotenv(env_file)
+    api_keys: list[str] = []
+    envs: tuple[str, ...] = ()
+    for provider, values in PROVIDER_ENV_MAP.items():
+        if provider in provider_url.lower():
+            envs = values
+    if not envs:
+        envs = ("LLM_API_KEYS", "LLM_API_KEY")
+    for k in envs:
+        keys = os.getenv(k)
+        if keys:
+            for key in keys.split(","):
+                cleaned = key.strip()
+                if key and key not in api_keys:
+                    api_keys.append(cleaned)
+    if not api_keys:
+        raise ValueError(f"Expected env variables from {provider_url}: {envs}")
+    return api_keys
 
 
 class KeyRotator:
